@@ -12,4 +12,4 @@ ENV MEDIA_HOST_STORAGE_DIR=/data
 
 EXPOSE 8010
 
-CMD ["uv", "run", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8010"]
+CMD ["uv", "run", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8010", "--proxy-headers", "--forwarded-allow-ips", "*"]
