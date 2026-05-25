@@ -3,11 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@dataclass(slots=True)
+class MediaImage:
+    media_id: str
+    url: str
+    mime_type: str
 
 
 @dataclass(slots=True)
@@ -18,6 +24,20 @@ class MediaAttachment:
     preview_url: str | None = None
     mime_type: str | None = None
     source: str = "truthsocial"
+
+    @property
+    def is_image(self) -> bool:
+        return (self.mime_type or "").startswith("image/") or self.media_type == "image"
+
+    def prompt_image(self) -> MediaImage | None:
+        mime_type = self.mime_type or ""
+        if mime_type.startswith("image/") and self.url:
+            return MediaImage(media_id=self.media_id, url=self.url, mime_type=mime_type)
+        if self.media_type == "image" and self.url:
+            return MediaImage(media_id=self.media_id, url=self.url, mime_type=mime_type or "image/png")
+        if self.preview_url:
+            return MediaImage(media_id=self.media_id, url=self.preview_url, mime_type="image/png")
+        return None
 
 
 @dataclass(slots=True)
@@ -36,7 +56,7 @@ class NormalizedPost:
     media: list[MediaAttachment]
     created_at: str | None
     quote_post_id: str | None = None
-    source_payload: dict[str, Any] = field(default_factory=dict)
+    source_payload: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -45,7 +65,7 @@ class NotificationItem:
     post_id: str
     reason: str
     account_handle: str
-    payload: dict[str, Any]
+    payload: dict[str, object]
 
 
 @dataclass(slots=True)
@@ -114,7 +134,7 @@ class AgentResponse:
 @dataclass(slots=True)
 class PublishResult:
     status_id: str
-    raw_response: dict[str, Any]
+    raw_response: dict[str, object]
     published_at: datetime = field(default_factory=utc_now)
 
 

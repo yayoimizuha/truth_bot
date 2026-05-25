@@ -31,12 +31,10 @@ class Publisher:
         target_post: NormalizedPost,
         hosted_media_url: str | None = None,
     ) -> str:
-        mentions = list(dict.fromkeys(target_post.leading_mentions + response.mentions))
-        mention_prefix = " ".join(f"@{handle}" for handle in mentions if handle and handle != target_post.author_handle)
         body = response.text.strip()
         if hosted_media_url:
             body = f"{body}\n{hosted_media_url}".strip() if body else hosted_media_url
-        status = f"{mention_prefix} {body}".strip()
+        status = body
         if len(status) > self._char_limit:
             status = status[: self._char_limit - 1].rstrip() + "…"
         return status

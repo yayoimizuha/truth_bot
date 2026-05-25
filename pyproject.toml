@@ -15,5 +15,5 @@ dependencies = [
     "python-dotenv",
     "scrapling[all]",
     # "stable-diffusion-cpp-python; sys_platform == 'linux'",
-    "pynvml; sys_platform == 'linux'",
+    "nvidia-ml-py; sys_platform == 'linux'",
 ]

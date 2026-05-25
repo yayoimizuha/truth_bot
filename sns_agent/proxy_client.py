@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
 
 import httpx
 
@@ -18,10 +18,10 @@ class ProxyHttpClient:
         path: str,
         *,
         headers: dict[str, str] | None = None,
-        params: dict[str, Any] | None = None,
-        json_body: Any = None,
+        params: Mapping[str, object] | None = None,
+        json_body: object = None,
         content: bytes | None = None,
-        files: Any = None,
+        files: object = None,
     ) -> httpx.Response:
         response = await self._client.request(
             method,
@@ -35,16 +35,16 @@ class ProxyHttpClient:
         response.raise_for_status()
         return response
 
-    async def request_json(self, method: str, target_url: str, **kwargs: Any) -> Any:
+    async def request_json(self, method: str, target_url: str, **kwargs: object) -> object:
         response = await self.request(method, target_url, **kwargs)
         if not response.content:
             return None
         return response.json()
 
-    async def request_text(self, method: str, target_url: str, **kwargs: Any) -> str:
+    async def request_text(self, method: str, target_url: str, **kwargs: object) -> str:
         response = await self.request(method, target_url, **kwargs)
         return response.text
 
-    async def request_bytes(self, method: str, target_url: str, **kwargs: Any) -> bytes:
+    async def request_bytes(self, method: str, target_url: str, **kwargs: object) -> bytes:
         response = await self.request(method, target_url, **kwargs)
         return response.content

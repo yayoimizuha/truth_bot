@@ -31,11 +31,13 @@ class ServiceConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         image_generator.aclose = AsyncMock()
         video_generator = MagicMock()
         video_generator.aclose = AsyncMock()
+        publisher = MagicMock()
+        publisher.aclose = AsyncMock()
         with (
             patch.dict("os.environ", env, clear=False),
             patch("sns_agent.service.ProxyHttpClient", return_value=proxy),
             patch("sns_agent.service.TruthSocialClient"),
-            patch("sns_agent.service.Publisher"),
+            patch("sns_agent.service.Publisher", return_value=publisher),
             patch("sns_agent.service.ImageGenerator", return_value=image_generator),
             patch("sns_agent.service.VideoGenerator", return_value=video_generator),
             patch("sns_agent.service.LLMResponder", return_value=responder),
@@ -45,6 +47,7 @@ class ServiceConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         service._responder = responder
         service._image_generator = image_generator
         service._video_generator = video_generator
+        service._publisher = publisher
         return service
 
     async def test_poll_once_schedules_notifications_without_waiting_for_completion(self):
@@ -115,6 +118,7 @@ class ServiceConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         service._responder.aclose.assert_awaited_once()
         service._image_generator.aclose.assert_awaited_once()
         service._video_generator.aclose.assert_awaited_once()
+        service._publisher.aclose.assert_awaited_once()
 
     async def test_handle_notification_logs_received_prompt(self):
         service = self._build_service()

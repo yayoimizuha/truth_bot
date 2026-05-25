@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import logging
 import os
 from pathlib import Path
 import re
-from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 from .normalizer import normalize_status
 from .proxy_client import ProxyHttpClient
@@ -13,6 +15,7 @@ from .schemas import MediaAttachment, NormalizedPost, NotificationItem, PublishR
 
 BLANK_LINES_RE = re.compile(r"\n{3,}")
 logger = logging.getLogger(__name__)
+JsonObject = Mapping[str, object]
 
 
 class TruthSocialClient:
@@ -32,24 +35,27 @@ class TruthSocialClient:
             self._url("/api/v1/alerts?category=mentions&follow_mentions=false"),
         )
         notifications: list[NotificationItem] = []
-        for item in payload or []:
-            status = item.get("status")
-            if not status:
+        for item in _json_array(payload, "notifications"):
+            notification = _json_object(item, "notification")
+            status = notification.get("status")
+            if status is None:
                 continue
+            status_payload = _json_object(status, "notification.status")
+            account_payload = _json_object(notification.get("account") or {}, "notification.account")
             notifications.append(
                 NotificationItem(
-                    notification_id=str(item["id"]),
-                    post_id=str(status["id"]),
-                    reason=item.get("type") or "mention",
-                    account_handle=item.get("account", {}).get("acct") or "",
-                    payload=item,
+                    notification_id=_required_text(notification, "id"),
+                    post_id=_required_text(status_payload, "id"),
+                    reason=_optional_text(notification, "type") or "mention",
+                    account_handle=_optional_text(account_payload, "acct") or "",
+                    payload=dict(notification),
                 )
             )
         return notifications
 
     async def fetch_status(self, post_id: str) -> NormalizedPost:
         payload = await self._proxy.request_json("GET", self._url(f"/api/v1/statuses/{post_id}"))
-        return await self._normalize_and_expand(payload)
+        return await self._normalize_and_expand(_json_object(payload, "status"))
 
     async def fetch_ancestor_chain(self, post: NormalizedPost) -> list[NormalizedPost]:
         if not post.parent_post_id:
@@ -58,7 +64,10 @@ class TruthSocialClient:
             "GET",
             self._url(f"/api/v2/statuses/{post.post_id}/context/ancestors"),
         )
-        ancestors = [await self._normalize_and_expand(item) for item in payload or []]
+        ancestors = [
+            await self._normalize_and_expand(_json_object(item, "ancestor status"))
+            for item in _json_array(payload, "ancestor statuses")
+        ]
         return ancestors + [post]
 
     async def upload_media(self, filename: str, content: bytes, mime_type: str) -> MediaAttachment:
@@ -67,11 +76,12 @@ class TruthSocialClient:
             self._url("/api/v1/media"),
             files={"file": (filename, content, mime_type)},
         )
+        payload = _json_object(response, "uploaded media")
         return MediaAttachment(
-            media_id=str(response["id"]),
-            media_type=response.get("type") or "unknown",
-            url=response.get("url") or response.get("preview_url") or "",
-            preview_url=response.get("preview_url"),
+            media_id=_required_text(payload, "id"),
+            media_type=_optional_text(payload, "type") or "unknown",
+            url=_optional_text(payload, "url") or _optional_text(payload, "preview_url") or "",
+            preview_url=_optional_text(payload, "preview_url"),
             mime_type=mime_type,
         )
 
@@ -80,7 +90,7 @@ class TruthSocialClient:
             raise RuntimeError(f"media {media.media_id} has no download URL")
         return await self._proxy.request_bytes("GET", media.url)
 
-    async def _normalize_and_expand(self, payload: dict[str, Any]) -> NormalizedPost:
+    async def _normalize_and_expand(self, payload: JsonObject) -> NormalizedPost:
         post = normalize_status(payload)
         hosted_media, resolved_urls = await self._resolve_hosted_media(post.expanded_urls)
         if hosted_media:
@@ -99,19 +109,23 @@ class TruthSocialClient:
             if page_id is None:
                 continue
             try:
-                payload = await self._proxy.request_json("GET", f"{self._media_host_api_url}/api/pages/{page_id}")
-            except Exception as exc:
+                payload = _json_object(
+                    await self._proxy.request_json("GET", f"{self._media_host_api_url}/api/pages/{page_id}"),
+                    "hosted media page",
+                )
+            except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("failed to resolve hosted media url=%s error=%s", url, exc)
                 continue
-            items = payload.get("items") or []
-            for index, item in enumerate(items, start=1):
+            for index, item in enumerate(_json_array(payload.get("items", ()), "hosted media items"), start=1):
+                media_item = _json_object(item, "hosted media item")
                 media.append(
                     MediaAttachment(
                         media_id=f"media-host:{page_id}:{index}",
-                        media_type=item.get("kind") or "unknown",
-                        url=item.get("url") or "",
-                        preview_url=item.get("poster_url"),
-                        mime_type=item.get("mime_type") or item.get("poster_mime_type"),
+                        media_type=_optional_text(media_item, "kind") or "unknown",
+                        url=_optional_text(media_item, "url") or "",
+                        preview_url=_optional_text(media_item, "poster_url"),
+                        mime_type=_optional_text(media_item, "mime_type")
+                        or _optional_text(media_item, "poster_mime_type"),
                         source="media_host",
                     )
                 )
@@ -165,7 +179,7 @@ class TruthSocialClient:
         in_reply_to_id: str,
         media_ids: list[str] | None = None,
     ) -> PublishResult:
-        payload: dict[str, Any] = {
+        payload: dict[str, object] = {
             "content_type": "text/plain",
             "in_reply_to_id": in_reply_to_id,
             "media_ids": media_ids or [],
@@ -178,4 +192,31 @@ class TruthSocialClient:
             "group_timeline_visible": True,
         }
         response = await self._proxy.request_json("POST", self._url("/api/v1/statuses"), json_body=payload)
-        return PublishResult(status_id=str(response["id"]), raw_response=response)
+        response_payload = _json_object(response, "published status")
+        return PublishResult(status_id=_required_text(response_payload, "id"), raw_response=dict(response_payload))
+
+
+def _json_object(value: object, label: str) -> JsonObject:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a JSON object")
+    return value
+
+
+def _json_array(value: object, label: str) -> Sequence[object]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return value
+    raise ValueError(f"{label} must be a JSON array")
+
+
+def _required_text(payload: JsonObject, key: str) -> str:
+    value = _optional_text(payload, key)
+    if value is None:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _optional_text(payload: JsonObject, key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    return str(value)

@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from sns_agent.commands import CommandParseError, parse_command, to_image_request
+from sns_agent.image_backends import LocalModuleImageBackend, OpenRouterChatImageBackend
 from sns_agent.media import ImageGenerator
 from sns_agent.schemas import ImageGenerationRequest
 
@@ -65,8 +66,8 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                 },
                 clear=True,
             ),
-            patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls,
-            patch("sns_agent.media.AsyncOpenAI") as mock_openai_cls,
+            patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls,
+            patch("sns_agent.image_backends.AsyncOpenAI") as mock_openai_cls,
         ):
             self._mock_async_client(mock_client_cls)
             mock_openai = mock_openai_cls.return_value
@@ -98,8 +99,8 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                 },
                 clear=True,
             ),
-            patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls,
-            patch("sns_agent.media.AsyncOpenAI") as mock_openai_cls,
+            patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls,
+            patch("sns_agent.image_backends.AsyncOpenAI") as mock_openai_cls,
         ):
             self._mock_async_client(mock_client_cls)
             mock_openai = mock_openai_cls.return_value
@@ -116,7 +117,7 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
             mock_openai.images.generate = AsyncMock(side_effect=error)
 
             generator = ImageGenerator()
-            with patch("sns_agent.media.ImageGenerator._is_retryable_openai_error", return_value=False):
+            with patch("sns_agent.image_backends._is_retryable_openai_error", return_value=False):
                 with self.assertRaisesRegex(RuntimeError, "400.*bad request"):
                     await generator.generate(ImageGenerationRequest(prompt="hi"))
             await generator.aclose()
@@ -135,9 +136,9 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                 },
                 clear=True,
             ),
-            patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls,
-            patch("sns_agent.media.AsyncOpenAI") as mock_openai_cls,
-            patch("sns_agent.media.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
+            patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls,
+            patch("sns_agent.image_backends.AsyncOpenAI") as mock_openai_cls,
+            patch("sns_agent.image_backends.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
         ):
             self._mock_async_client(mock_client_cls)
             mock_openai = mock_openai_cls.return_value
@@ -148,7 +149,7 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
 
             generator = ImageGenerator()
             with patch(
-                "sns_agent.media.ImageGenerator._is_retryable_openai_error",
+                "sns_agent.image_backends._is_retryable_openai_error",
                 side_effect=lambda exc: exc is retryable_error,
             ):
                 images = await generator.generate(ImageGenerationRequest(prompt="hi"))
@@ -170,7 +171,7 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                 },
                 clear=True,
             ),
-            patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls,
+            patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls,
         ):
             mock_client = self._mock_async_client(mock_client_cls)
             response = MagicMock()
@@ -190,7 +191,7 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
             images = await generator.generate(ImageGenerationRequest(prompt="hi"))
             await generator.aclose()
 
-            self.assertEqual(generator._backend, "api")
+            self.assertIsInstance(generator._backend, OpenRouterChatImageBackend)
             self.assertEqual(len(images), 1)
             self.assertEqual(images[0].content, b"hello")
 
@@ -215,11 +216,13 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                     "STABLE_DIFFUSION_CPP_BINARY": "sd",
                 },
                 clear=True,
-            ), patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls:
+            ), patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls:
                 self._mock_async_client(mock_client_cls)
                 generator = ImageGenerator()
-                self.assertEqual(generator._resolve_local_model_name(None), "sdxl")
-                self.assertEqual(generator._resolve_local_model_module_path("sdxl"), model_file)
+                backend = generator._backend
+                self.assertIsInstance(backend, LocalModuleImageBackend)
+                self.assertEqual(backend.resolve_model_name(None), "sdxl")
+                self.assertEqual(backend.resolve_module_path("sdxl"), model_file)
                 await generator.aclose()
 
     async def test_local_backend_rejects_model_not_in_image_model_allowlist(self):
@@ -235,11 +238,13 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                     "IMAGE_MODELS_DIR": str(model_dir),
                 },
                 clear=True,
-            ), patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls:
+            ), patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls:
                 self._mock_async_client(mock_client_cls)
                 generator = ImageGenerator()
                 with self.assertRaises(RuntimeError):
-                    generator._resolve_local_model_name("other-model")
+                    backend = generator._backend
+                    self.assertIsInstance(backend, LocalModuleImageBackend)
+                    backend.resolve_model_name("other-model")
                 await generator.aclose()
 
     async def test_local_backend_loads_module_and_runs_cleanup(self):
@@ -267,7 +272,7 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                     "IMAGE_MODELS_DIR": str(model_dir),
                 },
                 clear=True,
-            ), patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls:
+            ), patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls:
                 self._mock_async_client(mock_client_cls)
                 generator = ImageGenerator()
                 images = await generator.generate(ImageGenerationRequest(prompt="hi"))
@@ -283,9 +288,10 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
             model_file = model_dir / "sdxl.py"
             model_file.write_text(
                 "from pathlib import Path\n"
+                "from sns_agent.schemas import GeneratedImage\n"
                 "COUNTER = 0\n"
                 "def generate(request):\n"
-                "    return [b'img']\n"
+                "    return [GeneratedImage(content=b'img')]\n"
                 "def cleanup():\n"
                 "    global COUNTER\n"
                 "    COUNTER += 1\n",
@@ -300,16 +306,18 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                     "IMAGE_MODELS_DIR": str(model_dir),
                 },
                 clear=True,
-            ), patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls:
+            ), patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls:
                 self._mock_async_client(mock_client_cls)
                 generator = ImageGenerator()
-                module = generator._load_local_model_module("sdxl", model_file)
+                backend = generator._backend
+                self.assertIsInstance(backend, LocalModuleImageBackend)
+                module = backend.load_module("sdxl", model_file)
                 module_name = module.__name__
                 with (
-                    patch("sns_agent.media.gc.collect") as gc_collect,
-                    patch.object(generator, "_best_effort_release_vram") as release_vram,
+                    patch("sns_agent.image_backends.gc.collect") as gc_collect,
+                    patch("sns_agent.image_backends.best_effort_release_vram") as release_vram,
                 ):
-                    await generator._teardown_local_model_module(module)
+                    await backend.teardown_module(module)
                 self.assertEqual(module.COUNTER, 1)
                 self.assertNotIn(module_name, __import__("sys").modules)
                 gc_collect.assert_called_once()
@@ -321,8 +329,9 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
             model_dir = Path(temp_dir)
             model_file = model_dir / "sdxl.py"
             model_file.write_text(
+                "from sns_agent.schemas import GeneratedImage\n"
                 "def generate(request):\n"
-                "    return [b'img']\n",
+                "    return [GeneratedImage(content=b'img')]\n",
                 encoding="utf-8",
             )
 
@@ -334,16 +343,18 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                     "IMAGE_MODELS_DIR": str(model_dir),
                 },
                 clear=True,
-            ), patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls:
+            ), patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls:
                 self._mock_async_client(mock_client_cls)
                 generator = ImageGenerator()
-                module_one = generator._load_local_model_module("sdxl", model_file)
-                module_two = generator._load_local_model_module("sdxl", model_file)
+                backend = generator._backend
+                self.assertIsInstance(backend, LocalModuleImageBackend)
+                module_one = backend.load_module("sdxl", model_file)
+                module_two = backend.load_module("sdxl", model_file)
                 try:
                     self.assertNotEqual(module_one.__name__, module_two.__name__)
                 finally:
-                    generator._unload_local_model_module(module_one)
-                    generator._unload_local_model_module(module_two)
+                    backend.unload_module(module_one)
+                    backend.unload_module(module_two)
                     await generator.aclose()
 
     async def test_image_generation_is_disabled_without_image_model(self):
@@ -356,7 +367,7 @@ class ImageGeneratorTests(unittest.IsolatedAsyncioTestCase):
                 },
                 clear=True,
             ),
-            patch("sns_agent.media.httpx.AsyncClient") as mock_client_cls,
+            patch("sns_agent.image_backends.httpx.AsyncClient") as mock_client_cls,
         ):
             self._mock_async_client(mock_client_cls)
             generator = ImageGenerator()

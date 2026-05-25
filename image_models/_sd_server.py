@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import mimetypes
@@ -99,7 +99,7 @@ class SDServerImageGenerator:
         try:
             import pynvml  # type: ignore
         except ImportError as exc:
-            raise RuntimeError("pynvml is required for stable-diffusion.cpp GPU selection") from exc
+            raise RuntimeError("nvidia-ml-py is required for stable-diffusion.cpp GPU selection") from exc
 
         try:
             pynvml.nvmlInit()
@@ -152,10 +152,12 @@ class SDServerImageGenerator:
             _GPU_CONDITION.notify_all()
 
     def _start_server(self, gpu_index: int) -> SDServerReservation:
-        binary = self._find_sd_server_binary()
+        binary = shutil.which("sd-server")
+        if binary is None:
+            raise RuntimeError("sd-server binary was not found on PATH")
         port = self._find_free_port()
         command = [
-            str(binary),
+            binary,
             "--listen-ip",
             _HOST,
             "--listen-port",
@@ -177,21 +179,6 @@ class SDServerImageGenerator:
         except Exception:
             self._stop_server(reservation)
             raise
-
-    @staticmethod
-    def _find_sd_server_binary() -> Path:
-        candidates = [
-            Path("/home/tomokazu/build/stable-diffusion.cpp/build/bin/sd-server"),
-            Path.home() / "build/stable-diffusion.cpp/build/bin/sd-server",
-            Path(__file__).resolve().parents[2] / "build/stable-diffusion.cpp/build/bin/sd-server",
-        ]
-        for candidate in candidates:
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return candidate
-        which_path = shutil.which("sd-server")
-        if which_path:
-            return Path(which_path)
-        raise RuntimeError("sd-server binary was not found in expected locations")
 
     @staticmethod
     def _find_free_port() -> int:
@@ -231,39 +218,22 @@ class SDServerImageGenerator:
         request_kwargs: dict[str, object]
         if is_edit:
             request_kwargs = {
-                "data": self._build_openai_edit_data(request),
+                "data": self._build_openai_payload(request, count=str(request.count)),
                 "files": self._build_reference_image_files(request),
             }
         else:
-            request_kwargs = {"json": self._build_openai_image_payload(request)}
+            payload = self._build_openai_payload(request, count=request.count)
+            payload["model"] = self._model_config.model_name
+            request_kwargs = {"json": payload}
         url = f"http://{_HOST}:{port}/v1/images/{route}"
         with httpx.Client(timeout=_REQUEST_TIMEOUT_SECONDS) as client:
             response = client.post(url, **request_kwargs)
             if response.status_code >= 400:
-                detail = self._response_detail(response)
                 raise RuntimeError(
                     f"local image {error_label} failed for model '{self._model_config.model_name}': "
-                    f"{response.status_code} {detail}"
+                    f"{response.status_code} {response.text.strip() or 'unknown error'}"
                 )
-            return self._decode_generated_images(response.json())
-
-    @staticmethod
-    def _response_detail(response: httpx.Response) -> str:
-        try:
-            data = response.json()
-        except ValueError:
-            return response.text.strip() or "unknown error"
-        if not isinstance(data, dict):
-            return json.dumps(data, ensure_ascii=True)
-        error = data.get("error")
-        if isinstance(error, dict):
-            return str(error.get("message") or error)
-        if error is not None:
-            return str(error)
-        message = data.get("message")
-        if message is not None:
-            return str(message)
-        return json.dumps(data, ensure_ascii=True)
+            return self._decode_generated_images(_required_mapping(response.json(), "response"))
 
     @staticmethod
     def _stop_server(reservation: SDServerReservation) -> None:
@@ -277,17 +247,17 @@ class SDServerImageGenerator:
             process.kill()
             process.wait(timeout=5)
 
-    def _build_openai_image_payload(self, request: ImageGenerationRequest) -> dict[str, object]:
-        payload = self._build_openai_payload(request, count=request.count)
-        payload["model"] = self._model_config.model_name
-        return payload
-
-    def _build_openai_edit_data(self, request: ImageGenerationRequest) -> dict[str, str]:
-        return self._build_openai_payload(request, count=str(request.count))
-
     def _build_openai_payload(self, request: ImageGenerationRequest, *, count: int | str) -> dict[str, object]:
+        prompt = request.prompt
+        extra_args = self._build_sd_cpp_extra_args(request)
+        if extra_args:
+            prompt = (
+                f"{prompt}\n{_SD_CPP_PROMPT_ARGS_OPEN}"
+                f"{json.dumps(extra_args, ensure_ascii=True)}"
+                f"{_SD_CPP_PROMPT_ARGS_CLOSE}"
+            )
         payload: dict[str, object] = {
-            "prompt": self._build_prompt_with_extra_args(request),
+            "prompt": prompt,
             "n": count,
             "output_format": _DEFAULT_OUTPUT_FORMAT,
         }
@@ -310,17 +280,6 @@ class SDServerImageGenerator:
             files.append(("image[]", (filename, reference_image.content, mime_type)))
         return files
 
-    def _build_prompt_with_extra_args(self, request: ImageGenerationRequest) -> str:
-        prompt = request.prompt
-        extra_args = self._build_sd_cpp_extra_args(request)
-        if extra_args:
-            prompt = (
-                f"{prompt}\n{_SD_CPP_PROMPT_ARGS_OPEN}"
-                f"{json.dumps(extra_args, ensure_ascii=True)}"
-                f"{_SD_CPP_PROMPT_ARGS_CLOSE}"
-            )
-        return prompt
-
     @staticmethod
     def _build_sd_cpp_extra_args(request: ImageGenerationRequest) -> dict[str, object]:
         sample_params: dict[str, object] = {
@@ -340,13 +299,15 @@ class SDServerImageGenerator:
             sample_params["sample_method"] = request.sampler
         return payload
 
-    def _decode_generated_images(self, payload: object) -> list[GeneratedImage]:
-        data = payload if isinstance(payload, dict) else {}
+    def _decode_generated_images(self, payload: Mapping[str, object]) -> list[GeneratedImage]:
+        data = payload.get("data")
+        if not isinstance(data, Sequence) or isinstance(data, (str, bytes, bytearray)):
+            raise RuntimeError("sd-server response field 'data' must be a list")
         images: list[GeneratedImage] = []
-        for index, item in enumerate(data.get("data") or [], start=1):
-            encoded = item.get("b64_json")
-            if not encoded:
-                continue
+        for index, item in enumerate(data, start=1):
+            encoded = _required_mapping(item, "generated image").get("b64_json")
+            if not isinstance(encoded, str) or not encoded:
+                raise RuntimeError("sd-server response field 'b64_json' must be a non-empty string")
             images.append(
                 GeneratedImage(
                     content=base64.b64decode(encoded),
@@ -357,6 +318,12 @@ class SDServerImageGenerator:
         if not images:
             raise RuntimeError(f"local image model '{self._model_config.model_name}' produced no images")
         return images
+
+
+def _required_mapping(value: object, label: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise RuntimeError(f"sd-server response field '{label}' must be an object")
+    return value
 
 
 def load_sd_server_model_config(

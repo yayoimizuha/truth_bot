@@ -20,7 +20,7 @@ class DummyMediaHostClient:
 
 
 class PublisherTests(unittest.TestCase):
-    def test_mentions_are_prefixed_and_deduped(self):
+    def test_mentions_are_not_prefixed(self):
         publisher = Publisher(DummySocialClient())
         post = NormalizedPost(
             post_id="1",
@@ -38,7 +38,7 @@ class PublisherTests(unittest.TestCase):
             created_at=None,
         )
         response = AgentResponse(text="@bob hello", mentions=["bob", "bot"])
-        self.assertEqual(publisher.build_status_text(response, post), "@bot @bob @bob hello")
+        self.assertEqual(publisher.build_status_text(response, post), "@bob hello")
 
     def test_publish_logs_outgoing_message(self):
         social = DummySocialClient()
@@ -64,7 +64,7 @@ class PublisherTests(unittest.TestCase):
             with self.assertLogs("sns_agent.publisher", level="INFO") as captured:
                 await publisher.publish(response, post)
             self.assertIn("sending message", captured.output[0])
-            self.assertIn("@bot hello", captured.output[0])
+            self.assertIn("text='hello'", captured.output[0])
 
         import asyncio
 

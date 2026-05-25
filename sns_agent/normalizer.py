@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 import re
-from typing import Any
+from collections.abc import Mapping, Sequence
 
 from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4.element import PageElement
 
 from .schemas import MediaAttachment, NormalizedPost
 
@@ -11,9 +13,10 @@ MENTION_RE = re.compile(r"@([A-Za-z0-9_.-]+)")
 URL_RE = re.compile(r"https?://[^\s]+")
 TRUTH_HANDLE_RE = re.compile(r"/@([A-Za-z0-9_.-]+)")
 LEADING_MENTION_RE = re.compile(r"^@([A-Za-z0-9_.-]+)\s*")
+JsonObject = Mapping[str, object]
 
 
-def _render_node(node: Any) -> str:
+def _render_node(node: PageElement) -> str:
     if isinstance(node, NavigableString):
         return str(node)
     if not isinstance(node, Tag):
@@ -59,37 +62,82 @@ def normalize_text(html: str) -> tuple[str, list[str]]:
     return plain_text, expanded_urls
 
 
-def normalize_status(payload: dict[str, Any]) -> NormalizedPost:
-    plain_text, expanded_urls = normalize_text(payload.get("content") or "")
+def normalize_status(payload: JsonObject) -> NormalizedPost:
+    account = _object_field(payload, "account")
+    plain_text, expanded_urls = normalize_text(_text_field(payload, "content"))
     leading_mentions, command_text = _split_leading_mentions(plain_text)
+    bot_username = os.getenv("TRUTHSOCIAL_USERNAME")
+    if bot_username:
+        leading_mentions = [mention for mention in leading_mentions if mention != bot_username]
     inline_mentions = [m.group(1) for m in MENTION_RE.finditer(command_text)]
     llm_text = command_text
 
-    media = [
-        MediaAttachment(
-            media_id=str(item["id"]),
-            media_type=item.get("type") or "unknown",
-            url=item.get("url") or item.get("preview_url") or "",
-            preview_url=item.get("preview_url"),
-            mime_type=item.get("mime_type"),
-        )
-        for item in payload.get("media_attachments", [])
-    ]
-
     return NormalizedPost(
-        post_id=str(payload["id"]),
-        author_handle=payload["account"]["acct"],
-        author_display_name=payload["account"].get("display_name") or payload["account"]["acct"],
-        parent_post_id=str(payload["in_reply_to_id"]) if payload.get("in_reply_to_id") else None,
-        raw_content=payload.get("content") or "",
+        post_id=_required_text_field(payload, "id"),
+        author_handle=_required_text_field(account, "acct"),
+        author_display_name=_text_field(account, "display_name") or _required_text_field(account, "acct"),
+        parent_post_id=_optional_text_field(payload, "in_reply_to_id"),
+        raw_content=_text_field(payload, "content"),
         plain_text=plain_text,
         llm_text=llm_text,
         command_text=command_text,
         leading_mentions=leading_mentions,
         inline_mentions=inline_mentions,
         expanded_urls=expanded_urls,
-        media=media,
-        created_at=payload.get("created_at"),
-        quote_post_id=str(payload["quote_id"]) if payload.get("quote_id") else None,
-        source_payload=payload,
+        media=_media_attachments(payload),
+        created_at=_optional_text_field(payload, "created_at"),
+        quote_post_id=_optional_text_field(payload, "quote_id"),
+        source_payload=dict(payload),
     )
+
+
+def _media_attachments(payload: JsonObject) -> list[MediaAttachment]:
+    return [_media_attachment(item) for item in _sequence_field(payload, "media_attachments")]
+
+
+def _media_attachment(item: object) -> MediaAttachment:
+    media = _require_object(item, "media attachment")
+    return MediaAttachment(
+        media_id=_required_text_field(media, "id"),
+        media_type=_text_field(media, "type") or "unknown",
+        url=_text_field(media, "url") or _text_field(media, "preview_url"),
+        preview_url=_optional_text_field(media, "preview_url"),
+        mime_type=_optional_text_field(media, "mime_type"),
+    )
+
+
+def _object_field(payload: JsonObject, key: str) -> JsonObject:
+    return _require_object(payload.get(key), key)
+
+
+def _require_object(value: object, label: str) -> JsonObject:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+    return value
+
+
+def _sequence_field(payload: JsonObject, key: str) -> Sequence[object]:
+    value = payload.get(key)
+    if value is None:
+        return []
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return value
+    raise ValueError(f"{key} must be a list")
+
+
+def _required_text_field(payload: JsonObject, key: str) -> str:
+    value = _optional_text_field(payload, key)
+    if value is None:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _text_field(payload: JsonObject, key: str) -> str:
+    return _optional_text_field(payload, key) or ""
+
+
+def _optional_text_field(payload: JsonObject, key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    return str(value)
