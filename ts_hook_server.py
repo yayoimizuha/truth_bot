@@ -2,9 +2,12 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from os import environ
 
 from dotenv import find_dotenv, load_dotenv
@@ -13,6 +16,14 @@ from scrapling.fetchers import StealthySession
 
 load_dotenv(find_dotenv())
 SUPPRESSED_ACCESS_PATH = "/api/v1/alerts?category=mentions&follow_mentions=false"
+_ACCESS_LOG_FILTER_CONFIGURED = False
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserFetchResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
 
 
 class AccessPathFilter(logging.Filter):
@@ -28,13 +39,22 @@ class AccessPathFilter(logging.Filter):
 
 
 def configure_access_log_filters() -> None:
-    logger = logging.getLogger("uvicorn.access")
-    if any(isinstance(filter_, AccessPathFilter) for filter_ in logger.filters):
+    global _ACCESS_LOG_FILTER_CONFIGURED
+    if _ACCESS_LOG_FILTER_CONFIGURED:
         return
+    logger = logging.getLogger("uvicorn.access")
     logger.addFilter(AccessPathFilter(SUPPRESSED_ACCESS_PATH))
+    _ACCESS_LOG_FILTER_CONFIGURED = True
 
 
 configure_access_log_filters()
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 class BrowserProxy:
@@ -194,13 +214,16 @@ class BrowserProxy:
     def _fetch(self, method: str, url: str, body_bytes: bytes | None, headers: dict[str, str]):
         self._normalize()
         self._login()
-        return self._raw_fetch(
+        response = self._raw_fetch(
             method=method,
             url=url,
             body_bytes=body_bytes,
             headers=headers,
             return_metadata=True,
         )
+        if not isinstance(response, BrowserFetchResponse):
+            raise RuntimeError("browser fetch did not return response metadata")
+        return response
 
     @staticmethod
     def _build_forward_headers(request: Request) -> dict[str, str]:
@@ -247,7 +270,7 @@ class BrowserProxy:
         }
         for attempt in range(2):
             try:
-                return self._page.evaluate(
+                result = self._page.evaluate(
                     """
                     async ({url, method, headers, bodyBase64, jsonBody, returnMetadata}) => {
                         const cleanHeaders = Object.fromEntries(
@@ -300,11 +323,17 @@ class BrowserProxy:
                     raise
                 self._wait_for_page_ready()
                 time.sleep(0.25)
+                continue
+            if return_metadata:
+                return _browser_fetch_response(result)
+            if not isinstance(result, str):
+                raise RuntimeError("browser fetch did not return response text")
+            return result
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.browser = await BrowserProxy().start()
+    app.state.browser = await BrowserProxy(headless=env_flag("TS_HOOK_HEADLESS")).start()
     try:
         yield
     finally:
@@ -331,7 +360,26 @@ async def proxy(request: Request, path: str = ""):
     except Exception as exc:
         return Response(content=f"Browser proxy error: {exc}", status_code=502)
     return Response(
-        content=base64.b64decode(response["bodyBase64"]) if response["bodyBase64"] else b"",
-        status_code=response["status"],
-        media_type=response["headers"].get("content-type"),
+        content=response.body,
+        status_code=response.status,
+        media_type=response.headers.get("content-type"),
+    )
+
+
+def _browser_fetch_response(value: object) -> BrowserFetchResponse:
+    if not isinstance(value, Mapping):
+        raise RuntimeError("browser fetch metadata must be an object")
+    status = value.get("status")
+    headers = value.get("headers")
+    body_base64 = value.get("bodyBase64")
+    if not isinstance(status, int):
+        raise RuntimeError("browser fetch metadata status must be an integer")
+    if not isinstance(headers, Mapping):
+        raise RuntimeError("browser fetch metadata headers must be an object")
+    if body_base64 is not None and not isinstance(body_base64, str):
+        raise RuntimeError("browser fetch metadata bodyBase64 must be a string")
+    return BrowserFetchResponse(
+        status=status,
+        headers={str(key): str(value) for key, value in headers.items()},
+        body=base64.b64decode(body_base64) if body_base64 else b"",
     )

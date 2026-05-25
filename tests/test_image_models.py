@@ -2,29 +2,22 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from image_models import coerce_generated_images
 from image_models._sd_server import GPUCandidate, SDServerImageGenerator, SDServerModelConfig, build_argument_list
-from sns_agent.schemas import GeneratedImage, ImageGenerationRequest, ReferenceImage
+from sns_agent.schemas import ImageGenerationRequest, ReferenceImage
 
 
 class ImageModelsTests(unittest.TestCase):
-    def test_coerce_generated_images_accepts_bytes(self):
-        images = coerce_generated_images([b"a", b"b"], source="dummy")
-        self.assertEqual(len(images), 2)
-        self.assertEqual(images[0].filename, "dummy-1.png")
-        self.assertEqual(images[0].source, "dummy")
-
-    def test_sd_server_gpu_discovery_requires_pynvml(self):
+    def test_sd_server_gpu_discovery_requires_nvidia_ml_py(self):
         with patch("builtins.__import__") as import_mock:
             real_import = __import__
 
             def side_effect(name, *args, **kwargs):
                 if name == "pynvml":
-                    raise ImportError("pynvml not available")
+                    raise ImportError("nvidia-ml-py not available")
                 return real_import(name, *args, **kwargs)
 
             import_mock.side_effect = side_effect
-            with self.assertRaisesRegex(RuntimeError, "pynvml is required"):
+            with self.assertRaisesRegex(RuntimeError, "nvidia-ml-py is required"):
                 SDServerImageGenerator._discover_gpus()
 
     def test_sd_server_gpu_availability_thresholds(self):
@@ -49,9 +42,9 @@ class ImageModelsTests(unittest.TestCase):
         self.assertFalse(SDServerImageGenerator._is_gpu_available(busy))
         self.assertTrue(SDServerImageGenerator._is_gpu_available(free))
 
-    def test_sd_server_builds_prompt_embedded_extra_args_for_openai_route(self):
+    def test_sd_server_builds_prompt_embedded_extra_args_for_openai_payload(self):
         generator = SDServerImageGenerator(SDServerModelConfig(model_name="sdxl", arguments=["--model", "dummy"]))
-        payload = generator._build_openai_image_payload(
+        payload = generator._build_openai_payload(
             ImageGenerationRequest(
                 prompt="cat",
                 size="1024x1024",
@@ -62,9 +55,9 @@ class ImageModelsTests(unittest.TestCase):
                 flow_shift=3.0,
                 seed=123,
                 sampler="euler",
-            )
+            ),
+            count=2,
         )
-        self.assertEqual(payload["model"], "sdxl")
         self.assertEqual(payload["n"], 2)
         self.assertEqual(payload["size"], "1024x1024")
         prompt = payload["prompt"]
@@ -93,9 +86,7 @@ class ImageModelsTests(unittest.TestCase):
                 )
             ],
         )
-        data = generator._build_openai_edit_data(
-            request
-        )
+        data = generator._build_openai_payload(request, count=str(request.count))
         files = generator._build_reference_image_files(request)
         self.assertEqual(data["n"], "1")
         self.assertEqual(data["output_format"], "png")
@@ -159,14 +150,15 @@ class ImageModelsTests(unittest.TestCase):
         self.assertIn("data", kwargs)
         self.assertIn("files", kwargs)
 
-    def test_sd_server_binary_search_prefers_known_paths(self):
+    def test_sd_server_binary_lookup_uses_path_only(self):
         candidate = "/usr/local/bin/sd-server"
-        with (
-            patch("image_models._sd_server.Path.is_file", return_value=False),
-            patch("image_models._sd_server.shutil.which", return_value=candidate),
-        ):
-            found = SDServerImageGenerator._find_sd_server_binary()
-        self.assertEqual(found, Path(candidate))
+        with patch("image_models._sd_server.shutil.which", return_value=candidate):
+            generator = SDServerImageGenerator(SDServerModelConfig(model_name="sdxl", arguments=[]))
+            with patch.object(generator, "_find_free_port", return_value=12345), patch.object(
+                generator, "_wait_until_ready"
+            ), patch("image_models._sd_server.subprocess.Popen") as popen:
+                generator._start_server(0)
+        self.assertEqual(popen.call_args.args[0][0], candidate)
 
     def test_build_argument_list_keeps_only_configured_paths(self):
         arguments = build_argument_list(

@@ -67,7 +67,7 @@ LLM 入力組み立て時のメディア埋め込みを確認します。
 
 - `bytes` から `GeneratedImage` への正規化
 - GPU/VRAM 統計表示文字列の整形
-- `pynvml` 未導入時に GPU 統計取得が空配列で安全に失敗すること
+- `nvidia-ml-py` 未導入時に GPU 統計取得が空配列で安全に失敗すること
 
 ## `test_gpu_tasks.py`
 

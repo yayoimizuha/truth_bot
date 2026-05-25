@@ -46,15 +46,9 @@ uv sync
 
 `.env` ファイルを作成し、必要な設定を記述してください。
 
-まずは最小構成です。
+まずはエージェント本体の最小構成です。別プロセスで起動済みの `ts_hook_server.py` に接続するだけなら、エージェント本体は Truth Social のログイン情報を直接使いません。
 
 ```env
-# Truth Social login for ts_hook_server.py
-TRUTHSOCIAL_CLIENT_ID=your_client_id
-TRUTHSOCIAL_CLIENT_SECRET=your_client_secret
-TRUTHSOCIAL_USERNAME=your_username
-TRUTHSOCIAL_PASSWORD=your_password
-
 # Truth Social browser proxy
 TS_HOOK_SERVER_BASE_URL=http://127.0.0.1:8000
 
@@ -71,6 +65,16 @@ STATE_DB_PATH=history.db
 # Optional media hosting service
 MEDIA_HOST_API_URL=http://127.0.0.1:8010
 MEDIA_HOST_UPLOAD_PASSWORD=shared_upload_password
+```
+
+`ts_hook_server.py` を起動する環境には、Truth Social のログイン情報も設定してください。同じ `.env` でプロキシとエージェントを両方起動する場合は、上の最小構成に追加します。
+
+```env
+# Truth Social login for ts_hook_server.py
+TRUTHSOCIAL_CLIENT_ID=your_client_id
+TRUTHSOCIAL_CLIENT_SECRET=your_client_secret
+TRUTHSOCIAL_USERNAME=your_username
+TRUTHSOCIAL_PASSWORD=your_password
 ```
 
 画像生成は `IMAGE_BACKEND` で切り替えます。`IMAGE_MODEL` は API / ローカル共通で使用可能モデル一覧をカンマ区切りで指定し、先頭がデフォルトになります。`/image_gen`、`/image_edit`、通常会話中の tool で `model` を明示した場合も、この一覧に含まれている必要があります。`IMAGE_MODEL` が未設定なら画像機能は無効です。
@@ -145,12 +149,12 @@ LLM_VISION_PATH=/home/tomokazu/models/Qwen-Image-Edit-2511/mmproj-F16.gguf
 
 | 変数名 | 必須 | デフォルト | 用途 |
 | --- | --- | --- | --- |
-| `TRUTHSOCIAL_CLIENT_ID` | `ts_hook_server.py` 利用時に必須 | なし | Truth Social OAuth クライアント ID |
-| `TRUTHSOCIAL_CLIENT_SECRET` | `ts_hook_server.py` 利用時に必須 | なし | Truth Social OAuth クライアントシークレット |
-| `TRUTHSOCIAL_USERNAME` | `ts_hook_server.py` 利用時に必須 | なし | Truth Social ログインユーザー名。返信履歴上で自分の発言判定にも利用 |
-| `TRUTHSOCIAL_PASSWORD` | `ts_hook_server.py` 利用時に必須 | なし | Truth Social ログインパスワード |
+| `TRUTHSOCIAL_CLIENT_ID` | `ts_hook_server.py` 起動環境で必須 | なし | Truth Social OAuth クライアント ID |
+| `TRUTHSOCIAL_CLIENT_SECRET` | `ts_hook_server.py` 起動環境で必須 | なし | Truth Social OAuth クライアントシークレット |
+| `TRUTHSOCIAL_USERNAME` | `ts_hook_server.py` 起動環境で必須 | なし | Truth Social ログインユーザー名。エージェント本体では返信履歴上で自分の発言判定にも任意利用 |
+| `TRUTHSOCIAL_PASSWORD` | `ts_hook_server.py` 起動環境で必須 | なし | Truth Social ログインパスワード |
 | `TS_HOOK_SERVER_BASE_URL` | 任意 | `http://127.0.0.1:8000` | エージェントが接続するローカル browser proxy の URL |
-| `TRUTHSOCIAL_BASE_URL` | 任意 | 空文字 | Truth Social API パスのベース URL を明示したい場合に使用。空なら proxy に相対パスで投げる |
+| `TRUTHSOCIAL_BASE_URL` | 任意 | 空文字 | Truth Social API パスのベース URL を明示したい場合に使用。通常の `ts_hook_server.py` 利用では未設定でよい |
 
 #### 通常会話 LLM
 
@@ -247,17 +251,13 @@ LLM_VISION_PATH=/home/tomokazu/models/Qwen-Image-Edit-2511/mmproj-F16.gguf
 
 ローカルバックエンドでは、`IMAGE_MODELS_DIR` 配下に `sdxl.py` や `flux.py` のような Python モジュールを置きます。`IMAGE_MODEL=sdxl,flux` の場合、`image_models/sdxl.py` と `image_models/flux.py` が候補になります。
 
-各モジュールは少なくとも `generate(request)` を定義してください。`generate` は `list[GeneratedImage]` または `list[bytes]` を返せます。同期関数でも非同期関数でも構いません。必要なら `cleanup()` を定義できます。cleanup はローカル実行 1 回ごとの teardown で最大 1 回だけ呼ばれ、その後にモジュールのアンロードと `gc.collect()` / VRAM 解放がまとめて走ります。
+各モジュールは少なくとも `generate(request)` を定義してください。`generate` は `list[GeneratedImage]` を返します。同期関数でも非同期関数でも構いません。必要なら `cleanup()` を定義できます。cleanup はローカル実行 1 回ごとの teardown で最大 1 回だけ呼ばれ、その後にモジュールのアンロードと `gc.collect()` / VRAM 解放がまとめて走ります。
 
 最小例は `image_models/example.py` のとおりで、クラス継承は不要です。
 
-この方式では `image_models/sdxl.py` が `stable-diffusion.cpp` の `sd-server` を都度起動し、`127.0.0.1` 上の OpenAI互換 `POST /v1/images/generations` を使って画像生成します。`sd-server` バイナリは次の順で自動探索します。
+この方式では `image_models/sdxl.py` が `PATH` 上の `sd-server` を都度起動し、`127.0.0.1` 上の OpenAI互換 `POST /v1/images/generations` を使って画像生成します。`sd-server` は事前に `PATH` へ通しておいてください。
 
-1. `/home/tomokazu/build/stable-diffusion.cpp/build/bin/sd-server`
-2. `~/build/stable-diffusion.cpp/build/bin/sd-server`
-3. `PATH` 上の `sd-server`
-
-GPU は `pynvml` で空き状況を見て選び、処理全体は既存の `GPU_TASK_MAX_CONCURRENCY` 制御の内側で動きます。`pynvml` が使えない場合や NVML 初期化に失敗した場合は、そのままエラーとして扱います。`sd-server` の標準出力・標準エラーは親プロセスへそのまま流れるので、モデルロード失敗や起動失敗はログで追えます。
+GPU は `nvidia-ml-py` が提供する `pynvml` モジュールで空き状況を見て選び、処理全体は既存の `GPU_TASK_MAX_CONCURRENCY` 制御の内側で動きます。`nvidia-ml-py` が使えない場合や NVML 初期化に失敗した場合は、そのままエラーとして扱います。`sd-server` の標準出力・標準エラーは親プロセスへそのまま流れるので、モデルロード失敗や起動失敗はログで追えます。
 
 既存互換が必要な場合は、API バックエンドで `IMAGE_API_STYLE=openrouter-chat` を指定すると、従来の OpenRouter chat completions 形式も利用できます。
 
@@ -278,6 +278,29 @@ uv run fastapi run ts_hook_server.py --port 8000
 ```bash
 uv run timeline_agent.py
 ```
+
+### systemd --user で起動
+
+常駐運用する場合は、同梱の unit file をユーザー systemd にリンクして有効化します。
+
+```bash
+mkdir -p ~/.config/systemd/user
+ln -sfn /home/tomokazu/truth_bot/deploy/systemd/truth-bot-ts-hook.service ~/.config/systemd/user/truth-bot-ts-hook.service
+ln -sfn /home/tomokazu/truth_bot/deploy/systemd/truth-bot.service ~/.config/systemd/user/truth-bot.service
+systemctl --user daemon-reload
+systemctl --user enable --now truth-bot-ts-hook.service
+systemctl --user enable --now truth-bot.service
+```
+
+状態確認とログ確認です。
+
+```bash
+systemctl --user status truth-bot-ts-hook.service truth-bot.service
+journalctl --user -u truth-bot-ts-hook.service -f
+journalctl --user -u truth-bot.service -f
+```
+
+unit file は `/home/tomokazu/truth_bot/.env` を `EnvironmentFile` として読みます。`truth-bot-ts-hook.service` は user systemd 上でブラウザを起動できるように `TS_HOOK_HEADLESS=1` を設定します。
 
 ## コマンド仕様
 
@@ -307,7 +330,7 @@ Add flowers ring on the cat's head.
 補足:
 `model:` を省略した場合は `IMAGE_MODEL` の先頭が使われます。
 `IMAGE_BACKEND=api` の場合、画像生成APIには `IMAGE_API_URL` / `IMAGE_API_KEY` で直接接続します。
-`IMAGE_BACKEND=stable-diffusion-cpp` の場合、`image_models/<model>.py` を動的ロードして実行し、終了後にメモリ解放処理を行います。`sdxl` では `sd-server` を都度起動して OpenAI互換 API で生成します。
+`IMAGE_BACKEND=stable-diffusion-cpp` の場合、`image_models/<model>.py` を動的ロードして実行し、終了後にメモリ解放処理を行います。`sdxl` では `PATH` 上の `sd-server` を都度起動して OpenAI互換 API で生成します。
 `/image_edit` は投稿または会話履歴に添付された画像を自動で取得し、それを `sd-server` の `image[]` に渡します。ファイルパス指定は不要です。
 `IMAGE_MODEL` やバックエンド設定が不足している場合、画像機能は無効になり、ダミー画像へのフォールバックは行いません。
 重いローカルGPU処理の同時実行数は `GPU_TASK_MAX_CONCURRENCY` で制限します。既定の `1` では画像生成リクエストは直列化されます。通知処理全体の並列数は `NOTIFICATION_MAX_CONCURRENCY` で制御します。

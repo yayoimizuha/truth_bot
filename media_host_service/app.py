@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import html
 from io import BytesIO
 import json
@@ -14,6 +16,101 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+JsonObject = Mapping[str, object]
+OG_WIDTH = 1200
+OG_HEIGHT = 630
+OG_GUTTER = 12
+
+
+@dataclass(slots=True)
+class MediaItem:
+    filename: str
+    mime_type: str
+    kind: str
+    url: str
+    poster_filename: str | None = None
+    poster_mime_type: str | None = None
+    poster_url: str | None = None
+
+    @classmethod
+    def from_json(cls, payload: JsonObject) -> MediaItem:
+        return cls(
+            filename=required_text(payload, "filename"),
+            mime_type=required_text(payload, "mime_type"),
+            kind=required_text(payload, "kind"),
+            url=required_text(payload, "url"),
+            poster_filename=optional_text(payload, "poster_filename"),
+            poster_mime_type=optional_text(payload, "poster_mime_type"),
+            poster_url=optional_text(payload, "poster_url"),
+        )
+
+    def to_json(self) -> dict[str, str]:
+        payload = {
+            "filename": self.filename,
+            "mime_type": self.mime_type,
+            "kind": self.kind,
+            "url": self.url,
+        }
+        if self.poster_filename is not None:
+            payload["poster_filename"] = self.poster_filename
+        if self.poster_mime_type is not None:
+            payload["poster_mime_type"] = self.poster_mime_type
+        if self.poster_url is not None:
+            payload["poster_url"] = self.poster_url
+        return payload
+
+    @property
+    def preview_filename(self) -> str:
+        return self.poster_filename or self.filename
+
+
+@dataclass(slots=True)
+class MediaPageMetadata:
+    page_id: str
+    items: list[MediaItem]
+
+    @classmethod
+    def from_json(cls, payload: JsonObject) -> MediaPageMetadata:
+        return cls(
+            page_id=required_text(payload, "page_id"),
+            items=[MediaItem.from_json(require_object(item, "media item")) for item in sequence_field(payload, "items")],
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "page_id": self.page_id,
+            "items": [item.to_json() for item in self.items],
+        }
+
+
+def require_object(value: object, label: str) -> JsonObject:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+    return value
+
+
+def required_text(payload: JsonObject, key: str) -> str:
+    value = optional_text(payload, key)
+    if value is None:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def optional_text(payload: JsonObject, key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    return str(value)
+
+
+def sequence_field(payload: JsonObject, key: str) -> Sequence[object]:
+    value = payload.get(key)
+    if value is None:
+        return []
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return value
+    raise ValueError(f"{key} must be a list")
 
 
 def storage_dir() -> Path:
@@ -55,11 +152,14 @@ def media_kind(mime_type: str) -> str:
     raise HTTPException(status_code=400, detail="only image and video files are supported")
 
 
-def load_metadata(page_id: str) -> dict:
+def load_metadata(page_id: str) -> MediaPageMetadata:
     metadata_path = ensure_storage_dir() / page_id / "metadata.json"
     if not metadata_path.exists():
         raise HTTPException(status_code=404, detail="page not found")
-    return json.loads(metadata_path.read_text())
+    try:
+        return MediaPageMetadata.from_json(require_object(json.loads(metadata_path.read_text()), "metadata"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail="invalid metadata") from exc
 
 
 def extract_video_poster(video_path: Path) -> Image.Image:
@@ -85,13 +185,12 @@ def save_video_poster(page_dir: Path, filename: str, video_path: Path) -> tuple[
     return poster_name, "image/png"
 
 
-def open_page_preview_images(page_id: str, items: list[dict[str, str]]) -> list[Image.Image]:
+def open_page_preview_images(page_id: str, items: list[MediaItem]) -> list[Image.Image]:
     page_dir = ensure_storage_dir() / page_id
     images: list[Image.Image] = []
     try:
         for item in items:
-            preview_name = item.get("poster_filename") or item["filename"]
-            image_path = page_dir / Path(preview_name).name
+            image_path = page_dir / Path(item.preview_filename).name
             image = Image.open(image_path)
             image.load()
             images.append(image.convert("RGB"))
@@ -113,33 +212,36 @@ def paste_image(canvas: Image.Image, source: Image.Image, box: tuple[int, int, i
 
 
 def render_og_image(images: list[Image.Image]) -> bytes:
-    width = 1200
-    height = 630
-    gutter = 12
-    canvas = Image.new("RGB", (width, height), color=(17, 17, 17))
-
     count = min(len(images), 4)
-    if count == 1:
-        boxes = [(0, 0, width, height)]
-    elif count == 2:
-        mid = width // 2
-        boxes = [(0, 0, mid - gutter // 2, height), (mid + gutter // 2, 0, width, height)]
-    else:
-        mid_x = width // 2
-        mid_y = height // 2
-        boxes = [
-            (0, 0, mid_x - gutter // 2, mid_y - gutter // 2),
-            (mid_x + gutter // 2, 0, width, mid_y - gutter // 2),
-            (0, mid_y + gutter // 2, mid_x - gutter // 2, height),
-            (mid_x + gutter // 2, mid_y + gutter // 2, width, height),
-        ]
-
-    for image, box in zip(images[:count], boxes, strict=False):
+    canvas = Image.new("RGB", (OG_WIDTH, OG_HEIGHT), color=(17, 17, 17))
+    for image, box in zip(images[:count], og_layout_boxes(count), strict=False):
         paste_image(canvas, image, box)
 
     output = BytesIO()
     canvas.save(output, format="PNG", optimize=True)
     return output.getvalue()
+
+
+def og_layout_boxes(count: int) -> list[tuple[int, int, int, int]]:
+    mid_x = OG_WIDTH // 2
+    mid_y = OG_HEIGHT // 2
+    two_column = [
+        (0, 0, mid_x - OG_GUTTER // 2, OG_HEIGHT),
+        (mid_x + OG_GUTTER // 2, 0, OG_WIDTH, OG_HEIGHT),
+    ]
+    four_grid = [
+        (0, 0, mid_x - OG_GUTTER // 2, mid_y - OG_GUTTER // 2),
+        (mid_x + OG_GUTTER // 2, 0, OG_WIDTH, mid_y - OG_GUTTER // 2),
+        (0, mid_y + OG_GUTTER // 2, mid_x - OG_GUTTER // 2, OG_HEIGHT),
+        (mid_x + OG_GUTTER // 2, mid_y + OG_GUTTER // 2, OG_WIDTH, OG_HEIGHT),
+    ]
+    layouts = {
+        1: [(0, 0, OG_WIDTH, OG_HEIGHT)],
+        2: two_column,
+        3: four_grid,
+        4: four_grid,
+    }
+    return layouts.get(count, [])
 
 
 app = FastAPI()
@@ -183,7 +285,8 @@ async def create_media_page(
     page_dir = ensure_storage_dir() / page_id
     page_dir.mkdir(parents=True, exist_ok=False)
 
-    items: list[dict[str, str]] = []
+    items: list[MediaItem] = []
+    page_committed = False
     try:
         for index, upload in enumerate(files, start=1):
             mime_type = upload.content_type or "application/octet-stream"
@@ -197,28 +300,26 @@ async def create_media_page(
             target_path = page_dir / filename
             target_path.write_bytes(await upload.read())
 
-            item = {
-                "filename": filename,
-                "mime_type": mime_type,
-                "kind": kind,
-                "url": str(request.url_for("media_file", page_id=page_id, filename=filename)),
-            }
+            item = MediaItem(
+                filename=filename,
+                mime_type=mime_type,
+                kind=kind,
+                url=str(request.url_for("media_file", page_id=page_id, filename=filename)),
+            )
             if kind == "video":
                 poster_filename, poster_mime_type = save_video_poster(page_dir, filename, target_path)
-                item["poster_filename"] = poster_filename
-                item["poster_mime_type"] = poster_mime_type
-                item["poster_url"] = str(request.url_for("media_file", page_id=page_id, filename=poster_filename))
+                item.poster_filename = poster_filename
+                item.poster_mime_type = poster_mime_type
+                item.poster_url = str(request.url_for("media_file", page_id=page_id, filename=poster_filename))
 
             items.append(item)
-    except Exception:
-        shutil.rmtree(page_dir, ignore_errors=True)
-        raise
 
-    metadata = {
-        "page_id": page_id,
-        "items": items,
-    }
-    (page_dir / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2))
+        metadata = MediaPageMetadata(page_id=page_id, items=items)
+        (page_dir / "metadata.json").write_text(json.dumps(metadata.to_json(), ensure_ascii=False, indent=2))
+        page_committed = True
+    finally:
+        if not page_committed:
+            shutil.rmtree(page_dir, ignore_errors=True)
 
     return {
         "page_id": page_id,
@@ -233,14 +334,14 @@ async def media_page_json(request: Request, page_id: str):
         "page_id": page_id,
         "public_url": build_public_url(request, page_id),
         "og_image_url": build_og_image_url(request, page_id),
-        "items": metadata.get("items") or [],
+        "items": [item.to_json() for item in metadata.items],
     }
 
 
 @app.get("/m/{page_id}", name="media_page")
 async def media_page(request: Request, page_id: str):
     metadata = load_metadata(page_id)
-    items = metadata.get("items") or []
+    items = metadata.items
     if not items:
         raise HTTPException(status_code=404, detail="page is empty")
 
@@ -297,23 +398,23 @@ async def media_page(request: Request, page_id: str):
     return HTMLResponse(content)
 
 
-def render_media_item(item: dict[str, str]) -> str:
-    if item.get("kind") == "video":
-        poster_url = item.get("poster_url")
+def render_media_item(item: MediaItem) -> str:
+    if item.kind == "video":
+        poster_url = item.poster_url
         poster_attr = f' poster="{html.escape(poster_url, quote=True)}"' if poster_url else ""
         return (
             f'<video controls preload="metadata" playsinline{poster_attr}>'
-            f'<source src="{html.escape(item["url"], quote=True)}" type="{html.escape(item["mime_type"], quote=True)}">'
+            f'<source src="{html.escape(item.url, quote=True)}" type="{html.escape(item.mime_type, quote=True)}">'
             "Your browser does not support the video tag."
             "</video>"
         )
-    return f'<img src="{html.escape(item["url"], quote=True)}" alt="generated media" loading="lazy">'
+    return f'<img src="{html.escape(item.url, quote=True)}" alt="generated media" loading="lazy">'
 
 
 @app.get("/og/{page_id}.png", name="og_image")
 async def og_image(page_id: str):
     metadata = load_metadata(page_id)
-    items = metadata.get("items") or []
+    items = metadata.items
     if not items:
         raise HTTPException(status_code=404, detail="page is empty")
     images = open_page_preview_images(page_id, items)
